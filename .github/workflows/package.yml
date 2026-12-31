@@ -256,6 +256,10 @@ jobs:
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
             ln -sf "$CONDA_LLVM/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
+          # Expose llvm-* / lld-link utilities on PATH without shadowing Xcode clang.
+          for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip llvm-readobj llvm-readelf lld-link; do
+            [ -x "$CONDA_LLVM/bin/$name" ] && ln -sf "$CONDA_LLVM/bin/$name" "$LOCAL_BIN/$name"
+          done
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
