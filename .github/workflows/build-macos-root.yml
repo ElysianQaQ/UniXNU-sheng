@@ -67,7 +67,7 @@ jobs:
             echo "$(pwd)/conda-zstd/bin" >> "$GITHUB_PATH"
           fi
           python3 --version
-          "$LOCAL_BIN/ipsw" --version
+          "$LOCAL_BIN/ipsw" version
           zstd --version || true
 
       - name: Build macOS 27.3 root image with verified .vroot hash tables
