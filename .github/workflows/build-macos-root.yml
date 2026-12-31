@@ -42,20 +42,32 @@ jobs:
           path: UniXNU
           submodules: false
 
-      - name: Verify required tools (hdiutil, aea, zstd)
+      - name: Verify required tools (hdiutil, aea, zstd, ipsw)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          LOCAL_BIN="$(pwd)/local-bin"
+          mkdir -p "$LOCAL_BIN"
+
           for t in hdiutil aea python3 shasum split; do
             command -v "$t" >/dev/null || { echo "Missing tool: $t" >&2; exit 1; }
           done
+
+          # Download prebuilt blacktop/ipsw x86_64 binary (needed to fetch AEA decryption keys).
+          IPSW_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/blacktop/ipsw/releases/latest" \
+            | python3 -c "import json, re, sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if re.fullmatch(r'ipsw_.*_macOS_x86_64\.tar\.gz', a['name'])))")
+          curl -fsSL "$IPSW_URL" | tar -xz -C "$LOCAL_BIN" ipsw
+          chmod +x "$LOCAL_BIN/ipsw"
+          echo "$LOCAL_BIN" >> "$GITHUB_PATH"
+
           if ! command -v zstd >/dev/null 2>&1; then
-            LOCAL_BIN="$(pwd)/local-bin"
-            mkdir -p "$LOCAL_BIN"
             curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C "$LOCAL_BIN" --strip-components=1 bin/micromamba
             "$LOCAL_BIN/micromamba" create -y -p "$(pwd)/conda-zstd" -c conda-forge zstd
             echo "$(pwd)/conda-zstd/bin" >> "$GITHUB_PATH"
           fi
           python3 --version
+          "$LOCAL_BIN/ipsw" --version
           zstd --version || true
 
       - name: Build macOS 27.3 root image with verified .vroot hash tables
