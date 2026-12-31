@@ -1,0 +1,170 @@
+name: build-macos-root
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  root-image:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
+    steps:
+      - name: Check initial disk space
+        run: df -h
+
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: false
+
+      - name: Resolve pinned UniXNU commit from v1.1.2 companion-pins.toml
+        id: pins
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY' >> "$GITHUB_OUTPUT"
+          import re, tomllib, sys
+          from pathlib import Path
+          data = tomllib.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+          sha = data['companion']['unixnu']['commit']
+          assert re.fullmatch(r'[0-9a-f]{40}', sha), f'Invalid unixnu pin: {sha!r}'
+          print(f'unixnu_ref={sha}')
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pins.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: false
+
+      - name: Verify required tools (hdiutil, aea, zstd)
+        run: |
+          set -euo pipefail
+          for t in hdiutil aea python3 shasum split; do
+            command -v "$t" >/dev/null || { echo "Missing tool: $t" >&2; exit 1; }
+          done
+          if ! command -v zstd >/dev/null 2>&1; then
+            LOCAL_BIN="$(pwd)/local-bin"
+            mkdir -p "$LOCAL_BIN"
+            curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xvj -C "$LOCAL_BIN" --strip-components=1 bin/micromamba
+            "$LOCAL_BIN/micromamba" create -y -p "$(pwd)/conda-zstd" -c conda-forge zstd
+            echo "$(pwd)/conda-zstd/bin" >> "$GITHUB_PATH"
+          fi
+          python3 --version
+          zstd --version || true
+
+      - name: Build macOS 27.3 root image with verified .vroot hash tables
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu build userdata -D ../device --os macos-27 --dry-run
+
+          python3 - <<'PY'
+          import hashlib, json, subprocess, sys
+          from pathlib import Path
+
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import disk_blocks, image_size
+
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          source = Ipsw(ctx)
+          vroot_dir = ctx.work / 'vroot-tables'
+          vroot_dir.mkdir(parents=True, exist_ok=True)
+          shipped_policies = Path('../device/scripts/policies') / ctx.board['board']['os_profile']
+
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              dmg = source.disk_image(window['component'])
+              size = image_size(dmg)
+              blocks = (size + 4095) // 4096
+              print(f'=== Generating {name}.vroot ({size} bytes, {blocks} blocks) from {dmg.name} ===', flush=True)
+
+              hashes_path = vroot_dir / f'{name}.hashes.bin'
+              full_hasher = hashlib.sha256()
+              table_hasher = hashlib.sha256()
+              remainder = b''
+
+              with hashes_path.open('wb') as out:
+                  for chunk in disk_blocks(dmg, size):
+                      full_hasher.update(chunk)
+                      buf = remainder + chunk
+                      full_len = (len(buf) // 4096) * 4096
+                      for off in range(0, full_len, 4096):
+                          h = hashlib.sha256(buf[off:off+4096]).digest()
+                          out.write(h)
+                          table_hasher.update(h)
+                      remainder = buf[full_len:]
+                  if remainder:
+                      padded = remainder + bytes(4096 - len(remainder))
+                      h = hashlib.sha256(padded).digest()
+                      out.write(h)
+                      table_hasher.update(h)
+
+              img_sha = full_hasher.hexdigest()
+              expected_sha = ctx.board['root'][name.lower() + '_image_sha256']
+              if img_sha != expected_sha:
+                  raise SystemExit(f'{name}: image SHA-256 mismatch: got {img_sha}, expected {expected_sha}')
+
+              table_digest = table_hasher.digest()
+              header_bytes = (shipped_policies / name / 'manifest.header.bin').read_bytes()
+              if table_digest not in header_bytes:
+                  raise SystemExit(f'{name}: hashes.bin SHA-256 ({table_digest.hex()}) not found in shipped manifest.header.bin!')
+              print(f'VERIFIED {name}: image_sha256={img_sha}, vroot_sha256={table_digest.hex()} (matches shipped v1.1.2 manifest.header.bin)', flush=True)
+
+              objects += ['--object', f'{name}.vroot={hashes_path}']
+
+          print('=== Building userdata-root.img (SHNGROOT v2 with .vroot tables) ===', flush=True)
+          subprocess.run(['./unixnu', 'build', 'userdata', '-D', '../device', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Compress, split, and checksum macos-root.img
+        run: |
+          set -euo pipefail
+          WORK_DIR="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          ROOT_IMG="$WORK_DIR/userdata/userdata-root.img"
+          ROOT_JSON="$WORK_DIR/userdata/userdata-root.json"
+          [ -f "$ROOT_IMG" ] || { echo "Missing $ROOT_IMG" >&2; exit 1; }
+          [ -f "$ROOT_JSON" ] || { echo "Missing $ROOT_JSON" >&2; exit 1; }
+
+          # Free IPSW/DMG cache before writing compressed split parts.
+          rm -rf UniXNU/.cache "$WORK_DIR/vroot-tables"
+          df -h
+
+          mkdir -p release-assets
+          cp "$ROOT_JSON" release-assets/userdata-root.json
+
+          echo "=== Compressing and splitting userdata-root.img into 1 GiB chunks ==="
+          zstd -T0 -3 -c "$ROOT_IMG" | split -b 1024m -a 3 - release-assets/macos-root.img.zst.part-
+          ls -lh release-assets/
+
+          cd release-assets
+          shasum -a 256 macos-root.img.zst.part-* userdata-root.json > SHA256SUMS
+          cat SHA256SUMS
+          echo "=== userdata-root.json ==="
+          cat userdata-root.json
+
+      - name: Upload split root image to private Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="macos-root-v1.1.2-run-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "sheng macOS 27.3 root image (v1.1.2, run ${GITHUB_RUN_ID})" \
+            --notes "macOS 27.3 (26C5035r) SHNGROOT v2 root image with verified .vroot tables for UniXNU-sheng v1.1.2 (compatible with 300 GiB macos partition + 270 GiB APFS Data)." \
+            release-assets/macos-root.img.zst.part-* \
+            release-assets/userdata-root.json \
+            release-assets/SHA256SUMS
