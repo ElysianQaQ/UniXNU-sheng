@@ -15,8 +15,11 @@ jobs:
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
       HOMEBREW_NO_INSTALL_UPGRADE: 1
     steps:
-      - name: Check initial disk space
-        run: df -h
+      - name: Free unused Xcode space and check disk
+        run: |
+          df -h
+          sudo rm -rf /Applications/Xcode*.app /Library/Developer/CoreSimulator || true
+          df -h
 
       - uses: actions/checkout@v4
         with:
@@ -156,8 +159,10 @@ jobs:
           cp "$ROOT_JSON" release-assets/userdata-root.json
 
           echo "=== Compressing and splitting userdata-root.img into 1 GiB chunks ==="
-          zstd -T0 -3 -c "$ROOT_IMG" | split -b 1024m -a 3 - release-assets/macos-root.img.zst.part-
+          zstd -T2 --fast=3 -c "$ROOT_IMG" | split -b 1024m -a 3 - release-assets/macos-root.img.zst.part-
+          rm -f "$ROOT_IMG"
           ls -lh release-assets/
+          df -h
 
           cd release-assets
           shasum -a 256 macos-root.img.zst.part-* userdata-root.json > SHA256SUMS
