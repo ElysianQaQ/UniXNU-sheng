@@ -260,6 +260,12 @@ jobs:
           for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip llvm-readobj llvm-readelf lld-link; do
             [ -x "$CONDA_LLVM/bin/$name" ] && ln -sf "$CONDA_LLVM/bin/$name" "$LOCAL_BIN/$name"
           done
+          # Symlink standard Homebrew LLVM/LLD opt paths for scripts that probe them directly.
+          sudo mkdir -p /usr/local/opt /opt/homebrew/opt
+          sudo ln -sfn "$CONDA_LLVM" /usr/local/opt/llvm
+          sudo ln -sfn "$CONDA_LLVM" /usr/local/opt/lld
+          sudo ln -sfn "$CONDA_LLVM" /opt/homebrew/opt/llvm
+          sudo ln -sfn "$CONDA_LLVM" /opt/homebrew/opt/lld
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
